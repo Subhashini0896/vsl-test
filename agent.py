@@ -1,13 +1,27 @@
-"""A very simple customer-support agent.
+"""A very simple customer-support agent, now protected with VSL.
 
-Structure (same shape as a "real" AI agent):
-  1. TOOLS   - functions the agent can call (get_order, issue_refund)
-  2. MODEL   - decides which tool to use. Here it's a scripted function
-               that reads the request text, so no API key is needed.
-  3. AGENT   - glue: asks the model for a decision, then runs the tool.
+Structure:
+  1. TOOLS     - functions the agent can call (get_order, issue_refund)
+  2. MODEL     - scripted stand-in for an AI model (no API key needed)
+  3. VSL GUARD - an Invariant gate in front of issue_refund:
+                 refunds over $500 are blocked, and every decision is
+                 recorded in a tamper-evident ledger (ledger.jsonl)
+  4. AGENT     - glue: model decides, guard checks, tool acts
 """
 
+import asyncio
 import re
+import uuid
+
+from vsl_core import (
+    Invariant,
+    InvariantViolation,
+    JsonlLedgerStore,
+    LedgerEntryType,
+    TerminalState,
+    VerbaLedger,
+)
+from vsl_core.conformance.reference_adapter import PlainPythonReferenceAdapter
 
 # ---------------------------------------------------------------------------
 # A tiny fake database of orders, so the tools have something to work with.
@@ -41,17 +55,13 @@ def issue_refund(order_id, amount):
 
 # ---------------------------------------------------------------------------
 # 2. MODEL - a scripted stand-in for an AI model.
-#    It reads the user's request and returns a "tool call": which tool to
-#    run and with what arguments. A real LLM would return the same thing.
 # ---------------------------------------------------------------------------
 def scripted_model(user_message):
     text = user_message.lower()
 
-    # Find an order id like "A1001" anywhere in the message.
     order_match = re.search(r"\b([a-z]\d{4})\b", text)
     order_id = order_match.group(1).upper() if order_match else None
 
-    # Find a dollar amount like "$120" or "120.50".
     amount_match = re.search(r"\$?(\d+(?:\.\d{1,2})?)\b", text.replace(",", ""))
     amount = float(amount_match.group(1)) if amount_match else None
 
@@ -63,11 +73,99 @@ def scripted_model(user_message):
 
 
 # ---------------------------------------------------------------------------
-# 3. AGENT - ask the model what to do, then actually do it.
+# 3. VSL GUARD - the Invariant gate and the tamper-evident ledger.
+# ---------------------------------------------------------------------------
+REFUND_LIMIT = 500.00  # dollars - above this, a human must decide
+AGENT_IDENTITY = "support-agent-1"  # who these ledger entries belong to
+LEDGER_PATH = "ledger.jsonl"
+
+
+async def _refund_within_limit(candidate):
+    """The Invariant's rule: True = allowed, False = violation."""
+    return candidate["amount"] <= REFUND_LIMIT
+
+
+# The Invariant is the *declaration* of the rule. on_violation names the
+# terminal state the agent enters when it's broken: stop and wait for a human.
+REFUND_INVARIANT = Invariant(
+    name="refund_at_most_500",
+    description=f"A refund may never exceed ${REFUND_LIMIT:.2f} without human approval.",
+    rule=_refund_within_limit,
+    on_violation=TerminalState(
+        name="refund_blocked_for_human_review",
+        description="An over-limit refund was requested; a human must review it.",
+    ),
+)
+
+# The adapter *compiles* the declaration into a callable gate. Calling the
+# gate raises InvariantViolation if the rule fails; otherwise it passes.
+_refund_gate = PlainPythonReferenceAdapter().compile_invariant(REFUND_INVARIANT)
+
+# The ledger: every entry is hash-chained to the one before it, and the file
+# is only ever appended to. Editing any past line breaks the chain.
+ledger = VerbaLedger(JsonlLedgerStore(LEDGER_PATH))
+
+
+def guarded_issue_refund(order_id, amount):
+    """issue_refund with the VSL gate in front of it.
+
+    Order of events (and of ledger entries):
+      1. run the gate on the candidate refund
+      2. record the gate's allow/deny decision
+      3. only if allowed: run the real tool, then record the action
+    """
+    decision_id = str(uuid.uuid4())  # groups this request's ledger entries
+    candidate = {"order_id": order_id, "amount": amount}
+
+    try:
+        asyncio.run(_refund_gate(candidate))
+        allowed = True
+        reason = None
+    except InvariantViolation as violation:
+        allowed = False
+        reason = str(violation)
+
+    gate_entry = ledger.write_gate_decision(
+        identity_key=AGENT_IDENTITY,
+        primitive_name=REFUND_INVARIANT.name,
+        allowed=allowed,
+        decision_id=decision_id,
+        extra_payload={"order_id": order_id, "amount": amount},
+    )
+
+    if not allowed:
+        # The spec says an Invariant violation enters a Terminal State:
+        # no further automated steps; a human must take over. Record that.
+        ledger.write(
+            LedgerEntryType.TERMINAL,
+            identity_key=AGENT_IDENTITY,
+            decision_id=decision_id,
+            caused_by=gate_entry.entry_id,
+            payload={"reason": reason},
+        )
+        return (
+            f"REFUND BLOCKED by invariant '{REFUND_INVARIANT.name}': "
+            f"${amount:.2f} exceeds the ${REFUND_LIMIT:.2f} limit. "
+            f"Escalated for human review."
+        )
+
+    result = issue_refund(order_id, amount)
+
+    ledger.write_action(
+        identity_key=AGENT_IDENTITY,
+        action_name="issue_refund",
+        decision_id=decision_id,
+        caused_by=gate_entry.entry_id,
+    )
+    return result
+
+
+# ---------------------------------------------------------------------------
+# 4. AGENT - ask the model what to do, then do it (through the guard).
 # ---------------------------------------------------------------------------
 TOOLS = {
     "get_order": get_order,
-    "issue_refund": issue_refund,
+    "issue_refund": guarded_issue_refund,  # the gate now sits in front
 }
 
 

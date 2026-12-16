@@ -7,3 +7,8 @@
 # Python cache files
 __pycache__/
 *.pyc
+
+# Generated ledgers (runtime output, recreated by every demo/test run)
+ledger.jsonl
+tamper_test_ledger.jsonl
+*.jsonl.lock
