@@ -1,0 +1,9 @@
+# Virtual environment - every machine builds its own, never share it
+.venv/
+
+# Secrets (API keys etc.) - must never be committed
+.env
+
+# Python cache files
+__pycache__/
+*.pyc
